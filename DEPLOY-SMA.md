@@ -82,8 +82,23 @@ signature (4 exact root names, `dupl/` present, 2 exact dupl names).
 
 ## Submodule deployment proof
 
-Verified from the fork-backed submodule at `apps/pigallery2`
-(see fork-integrate report for the exact commands and output).
+Verified from the fork-backed submodule at `apps/pigallery2`, not from the prospect
+checkout (2026-11-26):
+
+```bash
+cd apps/pigallery2
+./tester-env status    # RUNNING at http://localhost:18137, Heartbeat OK
+./tester-env verify    # exit 0: exact 4 root names + dupl/ with exact 2 names
+RUN_ID=probe PORT=18138 ./tester-env deploy   # cached build, seed + index to finished
+RUN_ID=probe PORT=18138 ./tester-env verify   # exit 0, identical exact listing
+RUN_ID=probe PORT=18138 ./tester-env reset    # probe removed; default stack untouched
+```
+
+Both instances verified the identical signature (root exactly
+`IMG_1252.jpg IMG_1401.jpg IMG_5910.jpg IMG_6220.jpg`, `dupl/` exactly
+`big_ben_only_time.jpg sydney_opera_house.jpg`). Reset removed only the
+probe container/network/volume; the default instance and shared browser
+infrastructure were untouched.
 
 ## Environment
 
