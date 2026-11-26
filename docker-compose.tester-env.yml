@@ -1,0 +1,27 @@
+# Tester-env compose overlay for PiGallery2: single SQLite container built from
+# the checked-out source via Dockerfile.tester-env. Not upstream's compose
+# (which uses the prebuilt bpatrik/pigallery2 image).
+name: "${COMPOSE_PROJECT_NAME:-tester-env-pigallery2}"
+
+services:
+  app:
+    image: "${TESTER_ENV_IMAGE:-tester-env-pigallery2:dev}"
+    environment:
+      - NODE_ENV=production
+      - PI_DOCKER=true
+      - default-Database-dbFolder=/app/data/db
+      - default-Media-folder=/app/data/images
+      - default-Media-tempFolder=/app/data/tmp
+      - default-Extensions-folder=/app/data/config/extensions
+      # Silence the default-admin warning banner for clean screenshots.
+      - Users-suppressDefUserWarn=true
+      - BASE_URL=${BASE_URL:-http://localhost:${APP_PORT:-18137}}
+    volumes:
+      - "pigallery2-data:/app/data"
+    ports:
+      - "${APP_PORT:-18137}:80"
+    restart: "no"
+
+volumes:
+  pigallery2-data:
+    name: "${DATA_VOLUME:-pigallery2-data}"

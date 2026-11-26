@@ -1,0 +1,238 @@
+#!/usr/bin/env bash
+# PiGallery2 - Tester Environment CLI (prospect draft, next to docker-compose.tester-env.yml).
+# See docs/APP_CLI_PATTERN.md in the corpus.
+# Commands: deploy, seed, verify, reset, stop, status, logs, help
+set -euo pipefail
+
+RUN_ID="${RUN_ID:-default}"
+PORT="${PORT:-18137}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+APP_USER="${APP_USER:-admin}"
+APP_PASSWORD="${APP_PASSWORD:-admin}"
+
+# Deterministic seed photos (relative to SCRIPT_DIR, all tracked in git).
+SEED_FILES=(
+  "demo/images/IMG_1252.jpg"
+  "demo/images/IMG_1401.jpg"
+  "demo/images/IMG_5910.jpg"
+  "demo/images/IMG_6220.jpg"
+  "demo/images/dupl/big_ben_only_time.jpg"
+  "demo/images/dupl/sydney_opera_house.jpg"
+)
+
+refresh_names() {
+    local suffix=""
+    [[ "${RUN_ID}" == "default" ]] || suffix="-${RUN_ID}"
+    COMPOSE_PROJECT="tester-env-pigallery2${suffix}"
+    # IMAGE_TAG set by scripts/rl-env to a content-addressed tag so identical
+    # (baseline, patch-set) combos share an image. Manual invocations get :dev.
+    IMAGE_NAME="${IMAGE_TAG:-tester-env-pigallery2:dev}"
+    APP_CONTAINER="${COMPOSE_PROJECT}-app-1"
+    export COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT}"
+    export TESTER_ENV_IMAGE="${IMAGE_NAME}"
+    export APP_PORT="${PORT}"
+    export DATA_VOLUME="pigallery2-data${suffix}"
+    # Browser-origin contract: the runner's browser cannot use localhost.
+    export BASE_URL="${BASE_URL:-${TESTER_ENV_BROWSER_ORIGIN:-http://localhost:${PORT}}}"
+}
+
+compose() {
+    docker compose -p "${COMPOSE_PROJECT}" -f "${SCRIPT_DIR}/docker-compose.tester-env.yml" "$@"
+}
+
+wait_http() {
+    echo "==> Waiting for /heartbeat (first boot builds the frontend cache; up to 300s)..."
+    for _ in $(seq 1 100); do
+        if curl -fsS "http://127.0.0.1:${PORT}/heartbeat" >/dev/null 2>&1; then
+            echo "==> App is up at http://localhost:${PORT}"
+            return 0
+        fi
+        sleep 3
+    done
+    echo "==> Timed out waiting for /heartbeat" >&2
+    compose logs --tail=120 app || true
+    return 1
+}
+
+require_running() {
+    docker ps --filter "name=^${APP_CONTAINER}$" --format '{{.Names}}' | grep -q . || {
+        echo "==> App container ${APP_CONTAINER} is not running; run './tester-env deploy' first." >&2
+        return 1
+    }
+}
+
+cmd_deploy() {
+    refresh_names
+    echo "==> Deploying PiGallery2 (image=${IMAGE_NAME}, project=${COMPOSE_PROJECT}, port=${PORT})..."
+    echo "==> Building image from the checked-out source..."
+    docker build -f "${SCRIPT_DIR}/Dockerfile.tester-env" -t "${IMAGE_NAME}" "${SCRIPT_DIR}"
+    compose up -d
+    wait_http
+    echo "==> Seeding deterministic photos and indexing..."
+    cmd_seed
+    echo "==> Deployment complete. App running at http://localhost:${PORT}"
+    echo "==> Credentials: ${APP_USER} / ${APP_PASSWORD}"
+}
+
+# Log in as admin and print the session cookie jar path pattern used by callers.
+# Usage: login_jar <jarfile>
+login_jar() {
+    local jar="$1"
+    curl -fsS -c "${jar}" -H 'Content-Type: application/json' \
+        -d "{\"loginCredential\":{\"username\":\"${APP_USER}\",\"password\":\"${APP_PASSWORD}\",\"rememberMe\":false}}" \
+        "http://127.0.0.1:${PORT}/pgapi/user/login" >/dev/null
+}
+
+# Trigger a full (solo) indexing run and poll until it finishes.
+run_indexing() {
+    local jar="$1"
+    echo "==> Starting full indexing job (soloRun, indexChangesOnly=false)..."
+    curl -fsS -b "${jar}" -H 'Content-Type: application/json' \
+        -d '{"soloRun":true,"config":{"indexChangesOnly":false}}' \
+        "http://127.0.0.1:${PORT}/pgapi/admin/jobs/scheduled/Indexing/start" >/dev/null
+    echo "==> Waiting for indexing to finish (up to 300s)..."
+    for _ in $(seq 1 100); do
+        local state
+        state="$(curl -fsS -b "${jar}" "http://127.0.0.1:${PORT}/pgapi/admin/jobs/scheduled/progress" \
+            | python3 -c 'import json,sys; d=json.load(sys.stdin)["result"]; print(next((p["state"] for p in d.values() if p.get("jobName")=="Indexing"), "missing"))')"
+        if [[ "${state}" == "5" ]]; then
+            echo "==> Indexing finished."
+            return 0
+        fi
+        if [[ "${state}" == "6" ]]; then
+            echo "==> Indexing job FAILED (state=6)" >&2
+            return 1
+        fi
+        sleep 3
+    done
+    echo "==> Timed out waiting for indexing" >&2
+    return 1
+}
+
+cmd_seed() {
+    refresh_names
+    require_running
+    echo "==> Copying ${#SEED_FILES[@]} deterministic seed photos into the Media folder..."
+    for f in "${SEED_FILES[@]}"; do
+        local dest_dir="/app/data/images/$(dirname "${f#demo/images/}")"
+        if [[ "$(dirname "${f#demo/images/}")" == "." ]]; then
+            dest_dir="/app/data/images"
+        fi
+        docker exec "${APP_CONTAINER}" mkdir -p "${dest_dir}"
+        docker cp "${SCRIPT_DIR}/${f}" "${APP_CONTAINER}:${dest_dir}/"
+    done
+    local jar
+    jar="$(mktemp)"
+    login_jar "${jar}"
+    run_indexing "${jar}"
+    rm -f "${jar}"
+    echo "==> Seed complete."
+}
+
+cmd_verify() {
+    refresh_names
+    require_running
+    echo "==> Verifying /heartbeat returns 200..."
+    curl -fsS "http://127.0.0.1:${PORT}/heartbeat" >/dev/null
+    echo "==> Verifying ${APP_USER}/${APP_PASSWORD} login..."
+    local jar
+    jar="$(mktemp)"
+    login_jar "${jar}"
+    echo "==> Verifying seeded gallery content (6 photos, incl. dupl/ folder)..."
+    local listing
+    listing="$(curl -fsS -b "${jar}" "http://127.0.0.1:${PORT}/pgapi/gallery/content/")"
+    local names
+    names="$(printf '%s' "${listing}" | python3 -c 'import json,sys; d=json.load(sys.stdin)["result"]["directory"]; print(" ".join(sorted(x.get("n","") for x in d.get("media",[]))))')"
+    echo "    root media: ${names}"
+    [[ "${names}" == "IMG_1252.jpg IMG_1401.jpg IMG_5910.jpg IMG_6220.jpg" ]] || {
+        echo "==> Expected exactly the 4 seeded root photos, got: ${names}" >&2
+        rm -f "${jar}"
+        return 1
+    }
+    local dirs
+    dirs="$(printf '%s' "${listing}" | python3 -c 'import json,sys; d=json.load(sys.stdin)["result"]["directory"]; print(" ".join(x.get("name","") for x in d.get("directories",[])))')"
+    echo "    root directories: ${dirs}"
+    grep -qw "dupl" <<<"${dirs}" || {
+        echo "==> Expected 'dupl' directory in the gallery root" >&2
+        rm -f "${jar}"
+        return 1
+    }
+    local dupl_names
+    dupl_names="$(curl -fsS -b "${jar}" "http://127.0.0.1:${PORT}/pgapi/gallery/content/dupl" | python3 -c 'import json,sys; d=json.load(sys.stdin)["result"]["directory"]; print(" ".join(sorted(x.get("n","") for x in d.get("media",[]))))')"
+    echo "    dupl media: ${dupl_names}"
+    [[ "${dupl_names}" == "big_ben_only_time.jpg sydney_opera_house.jpg" ]] || {
+        echo "==> Expected exactly the 2 seeded dupl photos, got: ${dupl_names}" >&2
+        rm -f "${jar}"
+        return 1
+    }
+    rm -f "${jar}"
+    echo "==> Verification complete."
+}
+
+cmd_reset() {
+    refresh_names
+    echo "==> Resetting environment (containers + data volume, image kept)..."
+    compose down -v --remove-orphans 2>/dev/null || true
+    docker volume rm "${DATA_VOLUME}" 2>/dev/null || true
+    echo "==> Reset complete. Run 'deploy' to start fresh."
+}
+
+cmd_stop() {
+    refresh_names
+    echo "==> Stopping containers (data volume preserved)..."
+    compose down 2>/dev/null || true
+    echo "==> Stopped."
+}
+
+cmd_logs() {
+    refresh_names
+    compose logs -f app 2>/dev/null || echo "App container not running."
+}
+
+cmd_status() {
+    refresh_names
+    if docker ps --filter "name=^${APP_CONTAINER}$" --format '{{.Names}}' | grep -q .; then
+        echo "Status: RUNNING"
+        echo "URL: http://localhost:${PORT}"
+        echo "Project: ${COMPOSE_PROJECT}"
+        curl -fsS "http://127.0.0.1:${PORT}/heartbeat" >/dev/null 2>&1 \
+            && echo "Heartbeat: OK" || echo "Heartbeat: NOT READY"
+    else
+        echo "Status: NOT RUNNING"
+        echo "Project: ${COMPOSE_PROJECT}"
+    fi
+}
+
+cmd_help() {
+    cat <<'EOF'
+Usage: ./tester-env <command>
+
+  deploy   Build image from source, start container, seed + index (admin/admin)
+  seed     Copy deterministic photos into the Media folder and run indexing
+  verify   Assert heartbeat, login, and seeded gallery content
+  reset    Stop containers and remove the data volume (image kept)
+  stop     Stop containers (data volume preserved)
+  logs     Tail app container logs
+  status   Show whether the app is running and on what port
+  help     Show this help
+
+Env: RUN_ID (default: default), PORT (default: 18137),
+     IMAGE_TAG (image name; default tester-env-pigallery2:dev),
+     APP_USER/APP_PASSWORD (default: admin/admin),
+     BASE_URL (defaults from TESTER_ENV_BROWSER_ORIGIN).
+EOF
+}
+
+cmd="${1:-help}"
+case "${cmd}" in
+    deploy) cmd_deploy ;;
+    seed) cmd_seed ;;
+    verify) cmd_verify ;;
+    reset) cmd_reset ;;
+    stop) cmd_stop ;;
+    logs) cmd_logs ;;
+    status) cmd_status ;;
+    help|--help|-h) cmd_help ;;
+    *) echo "Unknown command: ${cmd}" >&2; cmd_help; exit 1 ;;
+esac
